@@ -509,19 +509,22 @@ private fun DashboardCoinSlimPrompt(
     onOpenPusatCoin: () -> Unit
 ) {
     val client = coinState.statusSnapshot?.client
+    val isDeviceLocked = coinState.isDeviceLocked
     val isExhausted = client?.isExhaustedOrBlocked == true
     val isLow = client != null &&
         client.coinReguler <= com.example.domain.model.CoinRuleHelper.LOW_FREE_COIN_BANNER_THRESHOLD &&
         client.isLowWarning
 
-    if (!isExhausted && !isLow) return
+    if (!isDeviceLocked && !isExhausted && !isLow) return
+
+    val isDanger = isDeviceLocked || isExhausted
 
     Surface(
-        color = if (isExhausted) DangerRedContainer else WarningAmberContainer,
+        color = if (isDanger) DangerRedContainer else WarningAmberContainer,
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
             1.dp,
-            if (isExhausted) DangerRed.copy(alpha = 0.45f) else WarningAmber.copy(alpha = 0.5f)
+            if (isDanger) DangerRed.copy(alpha = 0.45f) else WarningAmber.copy(alpha = 0.5f)
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -539,17 +542,17 @@ private fun DashboardCoinSlimPrompt(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.weight(1f)
             ) {
-                CoinLetterBadge(sizeDp = 20, highlightDanger = isExhausted)
+                CoinLetterBadge(sizeDp = 20, highlightDanger = isDanger)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (isExhausted) {
-                        "Koin habis / diblokir! Ketuk untuk Top Up di Pusat Koin."
-                    } else {
-                        "Sisa koin menipis (${client?.usableCoins ?: 0} Koin). Isi ulang di Pusat Koin."
+                    text = when {
+                        isDeviceLocked -> "Perangkat terkunci di akun WA lain. Ketuk untuk detail di Pusat Koin."
+                        isExhausted -> "Koin habis / diblokir! Ketuk untuk Top Up di Pusat Koin."
+                        else -> "Sisa koin menipis (${client?.usableCoins ?: 0} Koin). Isi ulang di Pusat Koin."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
-                    color = if (isExhausted) DangerRed else SlateTextPrimary
+                    color = if (isDanger) DangerRed else SlateTextPrimary
                 )
             }
             Spacer(Modifier.width(6.dp))

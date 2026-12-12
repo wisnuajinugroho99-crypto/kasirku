@@ -2311,5 +2311,55 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
-}
 
+    @Test
+    fun `coin device lock detection and persistent device id behave consistently`() = kotlinx.coroutines.runBlocking {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val prefs = com.example.data.local.SessionPreferences(app)
+
+        val firstId = prefs.getOrCreateCoinDeviceId()
+        val secondId = prefs.getOrCreateCoinDeviceId()
+        assertTrue(firstId.isNotBlank())
+        assertEquals(firstId, secondId)
+
+        val client = com.example.data.remote.CoinServerClient(
+            deviceIdProvider = { prefs.getOrCreateCoinDeviceId() }
+        )
+        assertEquals(firstId, client.getOrCreateDeviceId())
+
+        val classified = com.example.data.remote.CoinServerClient.classifyMessage(
+            rawMessage = "DEVICE_LOCKED: Nomor sedang aktif di device lain",
+            statusCode = 403
+        )
+        assertEquals(com.example.domain.model.CoinErrorType.DEVICE_LOCKED, classified.errorType)
+        assertEquals(com.example.domain.model.CoinRuleHelper.DEVICE_LOCKED_MESSAGE, classified.message)
+        assertTrue(com.example.data.remote.CoinServerClient.isDeviceLockedError(classified))
+        assertTrue(
+            com.example.data.remote.CoinServerClient.isDeviceLockedError(
+                RuntimeException("wrapped", IllegalStateException("DEVICE_LOCKED"))
+            )
+        )
+        assertFalse(
+            com.example.data.remote.CoinServerClient.isDeviceLockedError(
+                com.example.domain.model.CoinServerException(
+                    com.example.domain.model.CoinErrorType.CLIENT_BLOCKED,
+                    "Client blocked"
+                )
+            )
+        )
+        assertFalse(
+            com.example.sync.ResilientCloudSyncLayer.isTransientOutage(
+                com.example.domain.model.CoinErrorType.DEVICE_LOCKED
+            )
+        )
+
+        val lockedResult = runCatching {
+            com.example.data.remote.CoinServerClient.parseConsumeResult(
+                raw = """{"ok":false,"success":false,"code":"DEVICE_LOCKED","message":"Locked on another device"}""",
+                actionType = "TRANSAKSI"
+            )
+        }
+        assertTrue(lockedResult.isFailure)
+        assertTrue(com.example.data.remote.CoinServerClient.isDeviceLockedError(lockedResult.exceptionOrNull()))
+    }
+}

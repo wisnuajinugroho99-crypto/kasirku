@@ -103,6 +103,7 @@ class SessionPreferences(private val context: Context) {
         val SELECTED_USER_ROLE = stringPreferencesKey("selected_user_role")
         val TRANSACTION_RETENTION_DAYS = intPreferencesKey("transaction_retention_days")
         val OFFLINE_COIN_FAILURES_JSON = stringPreferencesKey("offline_coin_failures_json")
+        val COIN_DEVICE_ID = stringPreferencesKey("coin_device_id")
     }
 
     companion object {
@@ -841,6 +842,23 @@ class SessionPreferences(private val context: Context) {
         context.kasirDataStore.edit { prefs ->
             prefs[Keys.COIN_WA_PHONE] = phone08.trim()
         }
+    }
+
+    suspend fun getOrCreateCoinDeviceId(): String {
+        val existing = (context.kasirDataStore.data.first()[Keys.COIN_DEVICE_ID] ?: "").trim()
+        if (existing.isNotBlank()) return existing
+        var resolved = ""
+        context.kasirDataStore.edit { prefs ->
+            val current = (prefs[Keys.COIN_DEVICE_ID] ?: "").trim()
+            if (current.isNotBlank()) {
+                resolved = current
+            } else {
+                val created = "AND-${java.util.UUID.randomUUID()}"
+                prefs[Keys.COIN_DEVICE_ID] = created
+                resolved = created
+            }
+        }
+        return resolved
     }
 
     suspend fun saveCoinStatusCacheJson(rawJson: String) {

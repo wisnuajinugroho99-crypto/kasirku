@@ -140,13 +140,31 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
     private val db = KasirDatabase.getInstance(context)
     private val networkMonitor = NetworkConnectivityMonitor(context)
     private val aiProductGenerator by lazy { AiProductGenerator(context) }
-    private val coinClient by lazy { CoinServerClient() }
+    private suspend fun resolveCoinServerConfig(): com.example.domain.model.CoinServerConfig {
+        val base = com.example.domain.model.CoinServerConfig()
+        val savedUrl = PrivateApiClient.normalizeBaseUrl(sessionPrefs.getApiBaseUrl())
+        val savedKey = sessionPrefs.getApiClientKey().trim()
+        return base.copy(
+            apiBaseUrl = savedUrl.ifBlank { base.apiBaseUrl }.trimEnd('/'),
+            apiClientKey = savedKey.ifBlank { base.apiClientKey }
+        )
+    }
+
+    private val coinClient by lazy {
+        CoinServerClient(
+            deviceIdProvider = { sessionPrefs.getOrCreateCoinDeviceId() },
+            configProvider = { resolveCoinServerConfig() }
+        )
+    }
     private var realtimeDebounceJob: Job? = null
     private val coinRealtimeClient by lazy {
         CoinRealtimeClient(
             scope = viewModelScope,
+            deviceIdProvider = { sessionPrefs.getOrCreateCoinDeviceId() },
+            configProvider = { resolveCoinServerConfig() },
             onPackagesOrConfigUpdated = { triggerRealtimeCoinRefreshDebounced() },
-            onOrderApproved = { orderCode, noWa -> handleRealtimeOrderApproved(orderCode, noWa) }
+            onOrderApproved = { orderCode, noWa -> handleRealtimeOrderApproved(orderCode, noWa) },
+            onDeviceLocked = { handleCoinDeviceLocked(it) }
         )
     }
     val repository = KasirRepository(
@@ -762,6 +780,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
     // --- Private Hosting Connection & Bidirectional Sync ---
 
     private suspend fun ensureCloudRegistrationCoinCharged(): Result<Unit> {
+        if (_coinUiState.value.isDeviceLocked) {
+            handleCoinDeviceLocked()
+            return Result.failure(CoinServerException(CoinErrorType.DEVICE_LOCKED, CoinRuleHelper.DEVICE_LOCKED_MESSAGE))
+        }
         val phone = _coinUiState.value.phone08
             .ifBlank { sessionPrefs.getCoinWaPhone() }
             .ifBlank { PhoneNormalizer.normalize08OrNull(storeSettings.value.noTelepon).orEmpty() }
@@ -786,6 +808,7 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 _coinUiState.value = _coinUiState.value.copy(
                     phone08 = phone,
                     isCloudRegistered = true,
+                    isDeviceLocked = false,
                     statusSnapshot = nextSnap,
                     lastError = null,
                     lastErrorType = null
@@ -796,6 +819,9 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 Result.success(Unit)
             },
             onFailure = { err ->
+                if (CoinServerClient.isDeviceLockedError(err)) {
+                    handleCoinDeviceLocked()
+                }
                 Result.failure(err)
             }
         )
@@ -2944,6 +2970,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
             }
             val isNewEmployee = existingId == null
             if (isNewEmployee) {
+                if (_coinUiState.value.isDeviceLocked) {
+                    emitMessage(CoinRuleHelper.DEVICE_LOCKED_MESSAGE)
+                    return@launch
+                }
                 val coinPhone = _coinUiState.value.phone08
                     .ifBlank { sessionPrefs.getCoinWaPhone() }
                     .ifBlank { PhoneNormalizer.normalize08OrNull(storeSettings.value.noTelepon).orEmpty() }
@@ -2968,7 +2998,12 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (deductRes.isFailure) {
                     _isBusy.value = false
-                    emitMessage(deductRes.exceptionOrNull()?.message ?: "Saldo Coin tidak mencukupi untuk menambah karyawan baru (75 Koin).")
+                    val err = deductRes.exceptionOrNull()
+                    if (CoinServerClient.isDeviceLockedError(err)) {
+                        handleCoinDeviceLocked()
+                    } else {
+                        emitMessage(err?.message ?: "Saldo Coin tidak mencukupi untuk menambah karyawan baru (75 Koin).")
+                    }
                     return@launch
                 }
                 val consumed = deductRes.getOrNull()
@@ -3071,15 +3106,30 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendAdminRegistrationOtp(email: String, phone: String, onCodeSent: () -> Unit) {
+    fun sendAdminRegistrationOtp(
+        email: String,
+        phone: String,
+        onCodeSent: () -> Unit,
+        onError: (String) -> Unit = {}
+    ) {
         val cleanEmail = email.trim()
         val normPhone628 = PhoneNormalizer.normalize628(phone)
         if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
-            emitMessage("Masukkan email admin yang valid.")
+            val msg = "Masukkan email admin yang valid."
+            emitMessage(msg)
+            onError(msg)
             return
         }
         if (normPhone628.isBlank() || PhoneNormalizer.normalize08OrNull(phone).isNullOrBlank()) {
-            emitMessage("Masukkan Nomor HP / WhatsApp yang valid (contoh: 08123456789 atau +62812...).")
+            val msg = "Masukkan Nomor HP / WhatsApp yang valid (contoh: 08123456789 atau +62812...)."
+            emitMessage(msg)
+            onError(msg)
+            return
+        }
+        if (!networkMonitor.isCurrentlyOnline()) {
+            val msg = "Tidak ada koneksi internet aktif. Sambungkan internet untuk mengirim OTP ke server."
+            emitMessage(msg)
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -3091,7 +3141,9 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage(msg.ifBlank { "Kode verifikasi OTP telah dikirim ke $cleanEmail & $normPhone628." })
                 onCodeSent()
             }.onFailure { err ->
-                emitMessage("Gagal mengirim OTP: ${PrivateApiClient.extractReadableError(err)}")
+                val msg = "Gagal mengirim OTP: ${PrivateApiClient.extractReadableError(err)}"
+                emitMessage(msg)
+                onError(msg)
             }
         }
     }
@@ -3102,26 +3154,47 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         phone: String,
         password: String,
         otpCode: String,
-        onSuccess: (UserAccount) -> Unit
+        onSuccess: (UserAccount) -> Unit,
+        onError: (String) -> Unit = {}
     ) {
         val cleanEmail = email.trim()
         val cleanStore = storeName.trim()
         val normPhone628 = PhoneNormalizer.normalize628(phone)
         val normPhone08 = PhoneNormalizer.normalize08OrNull(phone).orEmpty()
         if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
-            emitMessage("Masukkan format email yang valid.")
+            val msg = "Masukkan format email yang valid."
+            emitMessage(msg)
+            onError(msg)
             return
         }
-        if (cleanStore.isBlank() || password.length < 4 || otpCode.isBlank()) {
-            emitMessage("Nama toko, kata sandi (min 4 karakter), dan kode OTP wajib diisi.")
+        if (cleanStore.isBlank()) {
+            val msg = "Nama toko / usaha wajib diisi."
+            emitMessage(msg)
+            onError(msg)
+            return
+        }
+        if (password.length < 6) {
+            val msg = "Kata sandi minimal 6 karakter."
+            emitMessage(msg)
+            onError(msg)
+            return
+        }
+        if (otpCode.isBlank()) {
+            val msg = "Kode verifikasi (OTP) wajib diisi."
+            emitMessage(msg)
+            onError(msg)
             return
         }
         if (normPhone628.isBlank() || normPhone08.isBlank()) {
-            emitMessage("Nomor HP / WhatsApp wajib diisi dengan format valid (08... atau 628..., 10-14 digit).")
+            val msg = "Nomor HP / WhatsApp wajib diisi dengan format valid (08... atau 628..., 10-14 digit)."
+            emitMessage(msg)
+            onError(msg)
             return
         }
         if (!networkMonitor.isCurrentlyOnline()) {
-            emitMessage("Registrasi akun baru membutuhkan koneksi internet aktif ke server hosting.")
+            val msg = "Registrasi akun baru membutuhkan koneksi internet aktif ke server hosting."
+            emitMessage(msg)
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -3168,7 +3241,9 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage(authRes.message.ifBlank { "Akun & Nomor HP berhasil terdaftar dan disinkronkan ke server!" })
                 onSuccess(registeredUser)
             }.onFailure { err ->
-                emitMessage("Gagal mendaftarkan akun: ${PrivateApiClient.extractReadableError(err)}")
+                val msg = "Gagal mendaftarkan akun: ${PrivateApiClient.extractReadableError(err)}"
+                emitMessage(msg)
+                onError(msg)
             }
         }
     }
@@ -3738,6 +3813,30 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         _shouldAutoOpenPusatCoin.value = false
     }
 
+    private fun handleCoinDeviceLocked(message: String = CoinRuleHelper.DEVICE_LOCKED_MESSAGE) {
+        val cleanMsg = message.ifBlank { CoinRuleHelper.DEVICE_LOCKED_MESSAGE }
+        coinPendingPollingJob?.cancel()
+        coinPendingPollingJob = null
+        _coinUiState.value = _coinUiState.value.copy(
+            isLoadingStatus = false,
+            isCoinActionBusy = false,
+            isCreatingOrder = false,
+            isDeviceLocked = true,
+            lastError = cleanMsg,
+            lastErrorType = CoinErrorType.DEVICE_LOCKED
+        )
+        pushHeaderNotificationEntry(
+            title = "Perangkat Terkunci (DEVICE_LOCKED)",
+            message = cleanMsg,
+            severity = NotificationSeverity.ERROR,
+            targetAction = "PUSAT_COIN",
+            fixedId = "COIN_DEVICE_LOCKED",
+            showStrip = true,
+            showPopup = true
+        )
+        emitMessage(cleanMsg)
+    }
+
     private suspend fun persistCoinSnapshotAndEvaluateRules(snapshot: CoinStatusSnapshot) {
         sessionPrefs.saveCoinStatusCacheJson(CoinCacheCodec.encodeStatusSnapshot(snapshot))
         val client = snapshot.client
@@ -3862,9 +3961,11 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 force = false
             )
             statusRes.onSuccess { snapshot ->
+                dismissHeaderNotification("COIN_DEVICE_LOCKED")
                 _coinUiState.value = _coinUiState.value.copy(
                     phone08 = normalized,
                     isLoadingStatus = false,
+                    isDeviceLocked = false,
                     statusSnapshot = snapshot,
                     packages = pkgRes.packages,
                     lastPackageSyncMs = pkgRes.lastSyncMs,
@@ -3876,17 +3977,26 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("Status Coin Server berhasil dimuat untuk $normalized.")
                 onDone()
             }.onFailure { err ->
-                val coinErr = err as? CoinServerException
-                val msg = coinErr?.message ?: (err.message ?: "Gagal memuat status Coin Server.")
-                _coinUiState.value = _coinUiState.value.copy(
-                    phone08 = normalized,
-                    isLoadingStatus = false,
-                    packages = pkgRes.packages,
-                    lastPackageSyncMs = pkgRes.lastSyncMs,
-                    lastError = msg,
-                    lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
-                )
-                emitMessage(msg)
+                if (CoinServerClient.isDeviceLockedError(err)) {
+                    _coinUiState.value = _coinUiState.value.copy(
+                        phone08 = normalized,
+                        packages = pkgRes.packages,
+                        lastPackageSyncMs = pkgRes.lastSyncMs
+                    )
+                    handleCoinDeviceLocked()
+                } else {
+                    val coinErr = err as? CoinServerException
+                    val msg = coinErr?.message ?: (err.message ?: "Gagal memuat status Coin Server.")
+                    _coinUiState.value = _coinUiState.value.copy(
+                        phone08 = normalized,
+                        isLoadingStatus = false,
+                        packages = pkgRes.packages,
+                        lastPackageSyncMs = pkgRes.lastSyncMs,
+                        lastError = msg,
+                        lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
+                    )
+                    emitMessage(msg)
+                }
             }
         }
     }
@@ -3916,10 +4026,12 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 force = true
             )
             statusRes.onSuccess { snapshot ->
+                dismissHeaderNotification("COIN_DEVICE_LOCKED")
                 val effectiveSnapshot = if (flushedClient != null) snapshot.copy(client = flushedClient) else snapshot
                 _coinUiState.value = _coinUiState.value.copy(
                     phone08 = savedPhone,
                     isLoadingStatus = false,
+                    isDeviceLocked = false,
                     statusSnapshot = effectiveSnapshot,
                     packages = pkgRes.packages,
                     lastPackageSyncMs = pkgRes.lastSyncMs,
@@ -3932,17 +4044,25 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                     emitMessage("Saldo Coin Server & daftar harga paket diperbarui.")
                 }
             }.onFailure { err ->
-                val coinErr = err as? CoinServerException
-                val msg = coinErr?.message ?: (err.message ?: "Gagal memperbarui status Coin Server.")
-                _coinUiState.value = _coinUiState.value.copy(
-                    isLoadingStatus = false,
-                    packages = pkgRes.packages,
-                    lastPackageSyncMs = pkgRes.lastSyncMs,
-                    lastError = msg,
-                    lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
-                )
-                if (!silent) {
-                    emitMessage(msg)
+                if (CoinServerClient.isDeviceLockedError(err)) {
+                    _coinUiState.value = _coinUiState.value.copy(
+                        packages = pkgRes.packages,
+                        lastPackageSyncMs = pkgRes.lastSyncMs
+                    )
+                    handleCoinDeviceLocked()
+                } else {
+                    val coinErr = err as? CoinServerException
+                    val msg = coinErr?.message ?: (err.message ?: "Gagal memperbarui status Coin Server.")
+                    _coinUiState.value = _coinUiState.value.copy(
+                        isLoadingStatus = false,
+                        packages = pkgRes.packages,
+                        lastPackageSyncMs = pkgRes.lastSyncMs,
+                        lastError = msg,
+                        lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
+                    )
+                    if (!silent) {
+                        emitMessage(msg)
+                    }
                 }
             }
         }
@@ -3950,6 +4070,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createCoinOrder(packageId: String) {
         if (_coinUiState.value.isCreatingOrder) return
+        if (_coinUiState.value.isDeviceLocked) {
+            emitMessage(CoinRuleHelper.DEVICE_LOCKED_MESSAGE)
+            return
+        }
         viewModelScope.launch {
             val savedPhone = _coinUiState.value.phone08.ifBlank { sessionPrefs.getCoinWaPhone() }
             if (savedPhone.isBlank()) {
@@ -3981,14 +4105,18 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 updateCoinPendingOrderPolling(updatedSnap)
                 emitMessage(created.message.ifBlank { "Order ${created.order.orderCode} berhasil dibuat!" })
             }.onFailure { err ->
-                val coinErr = err as? CoinServerException
-                val msg = coinErr?.message ?: (err.message ?: "Gagal membuat order Coin Server.")
-                _coinUiState.value = _coinUiState.value.copy(
-                    isCreatingOrder = false,
-                    lastError = msg,
-                    lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
-                )
-                emitMessage(msg)
+                if (CoinServerClient.isDeviceLockedError(err)) {
+                    handleCoinDeviceLocked()
+                } else {
+                    val coinErr = err as? CoinServerException
+                    val msg = coinErr?.message ?: (err.message ?: "Gagal membuat order Coin Server.")
+                    _coinUiState.value = _coinUiState.value.copy(
+                        isCreatingOrder = false,
+                        lastError = msg,
+                        lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
+                    )
+                    emitMessage(msg)
+                }
             }
         }
     }
@@ -4002,6 +4130,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun consumeCoinForTransactionOrShowError(refCode: String): Boolean {
+        if (_coinUiState.value.isDeviceLocked) {
+            handleCoinDeviceLocked()
+            return false
+        }
         val savedPhone = _coinUiState.value.phone08.ifBlank { sessionPrefs.getCoinWaPhone() }
         if (savedPhone.isBlank()) {
             val msg = "Konfirmasi nomor WhatsApp (08...) di menu Pusat Coin terlebih dahulu sebelum bertransaksi."
@@ -4035,6 +4167,7 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _coinUiState.value = _coinUiState.value.copy(
                     isCoinActionBusy = false,
+                    isDeviceLocked = false,
                     statusSnapshot = nextSnap,
                     lastError = null,
                     lastErrorType = null,
@@ -4048,7 +4181,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
             onFailure = { err ->
                 val coinErr = err as? CoinServerException
                 val errType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
-                if (ResilientCloudSyncLayer.isTransientOutage(errType)) {
+                if (CoinServerClient.isDeviceLockedError(err) || errType == CoinErrorType.DEVICE_LOCKED) {
+                    handleCoinDeviceLocked()
+                    false
+                } else if (ResilientCloudSyncLayer.isTransientOutage(errType)) {
                     // Resilient fallback: NEVER fail checkout during Cloud/network outage.
                     val queuedCount = ResilientCloudSyncLayer.enqueueOfflineCoinEvent(
                         sessionPrefs = sessionPrefs,
@@ -4083,6 +4219,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         onExportAction: () -> Unit
     ) {
         if (_coinUiState.value.isCoinActionBusy || _isBusy.value) return
+        if (_coinUiState.value.isDeviceLocked) {
+            emitMessage(CoinRuleHelper.DEVICE_LOCKED_MESSAGE)
+            return
+        }
         viewModelScope.launch {
             val savedPhone = _coinUiState.value.phone08.ifBlank { sessionPrefs.getCoinWaPhone() }
             if (savedPhone.isBlank()) {
@@ -4112,6 +4252,7 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _coinUiState.value = _coinUiState.value.copy(
                     isCoinActionBusy = false,
+                    isDeviceLocked = false,
                     statusSnapshot = nextSnap,
                     lastError = null,
                     lastErrorType = null,
@@ -4125,14 +4266,18 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 onExportAction()
             }.onFailure { err ->
-                val coinErr = err as? CoinServerException
-                val msg = coinErr?.message ?: (err.message ?: "Ekspor gagal diverifikasi Coin Server.")
-                _coinUiState.value = _coinUiState.value.copy(
-                    isCoinActionBusy = false,
-                    lastError = msg,
-                    lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
-                )
-                emitMessage(msg)
+                if (CoinServerClient.isDeviceLockedError(err)) {
+                    handleCoinDeviceLocked()
+                } else {
+                    val coinErr = err as? CoinServerException
+                    val msg = coinErr?.message ?: (err.message ?: "Ekspor gagal diverifikasi Coin Server.")
+                    _coinUiState.value = _coinUiState.value.copy(
+                        isCoinActionBusy = false,
+                        lastError = msg,
+                        lastErrorType = coinErr?.errorType ?: CoinErrorType.SERVER_ERROR
+                    )
+                    emitMessage(msg)
+                }
             }
         }
     }

@@ -129,6 +129,8 @@ fun PosScreen(
     }
 
     val isCadanganDepleted = CoinRuleHelper.isCadanganDepleted(coinState.statusSnapshot?.client)
+    val isDeviceLocked = coinState.isDeviceLocked
+    val isPurchaseBlocked = isCadanganDepleted || isDeviceLocked
     val totalItems = remember(cart) { cart.sumOf { it.qty } }
     val totalPrice = remember(cart) { cart.sumOf { it.subtotal } }
     val totalDiscountSaved = remember(cart) { cart.sumOf { it.diskonSubtotal } }
@@ -298,6 +300,7 @@ fun PosScreen(
                     selectedCategory = selectedCategory,
                     onCategorySelected = { selectedCategory = it },
                     isCadanganDepleted = isCadanganDepleted,
+                    isDeviceLocked = isDeviceLocked,
                     onAddProduct = { viewModel.addToCart(it) },
                     onIncrementCart = { viewModel.incrementCartItem(it) },
                     onDecrementCart = { viewModel.decrementCartItem(it) },
@@ -310,6 +313,7 @@ fun PosScreen(
                     history = customItemsHistory,
                     cart = cart,
                     isCadanganDepleted = isCadanganDepleted,
+                    isDeviceLocked = isDeviceLocked,
                     onAddCustom = { name, price, qty, unit ->
                         viewModel.addCustomProductToCart(name, price, qty, unit)
                     },
@@ -381,25 +385,25 @@ fun PosScreen(
                     ) {
                         OutlinedButton(
                             onClick = { showSplitItemDialog = true },
-                            enabled = !isCadanganDepleted,
+                            enabled = !isPurchaseBlocked,
                             modifier = Modifier
                                 .weight(0.85f)
                                 .height(46.dp)
                                 .testTag("pos_split_pay_button"),
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.2.dp, if (isCadanganDepleted) SlateBorder else PrimaryBlue),
+                            border = BorderStroke(1.2.dp, if (isPurchaseBlocked) SlateBorder else PrimaryBlue),
                             contentPadding = PaddingValues(horizontal = 8.dp)
                         ) {
                             Icon(
                                 Icons.Default.Group,
                                 contentDescription = "Bayar Terpisah",
-                                tint = if (isCadanganDepleted) SlateTextMuted else PrimaryBlue,
+                                tint = if (isPurchaseBlocked) SlateTextMuted else PrimaryBlue,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 "Terpisah",
-                                color = if (isCadanganDepleted) SlateTextMuted else PrimaryBlue,
+                                color = if (isPurchaseBlocked) SlateTextMuted else PrimaryBlue,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -408,7 +412,7 @@ fun PosScreen(
                         }
                         Button(
                             onClick = onNavigateToCheckout,
-                            enabled = totalItems > 0 && !isCadanganDepleted,
+                            enabled = totalItems > 0 && !isPurchaseBlocked,
                             modifier = Modifier
                                 .weight(1.45f)
                                 .height(54.dp)
@@ -500,6 +504,7 @@ private fun NormalPosCatalogPanel(
     selectedCategory: String,
     onCategorySelected: (String) -> Unit,
     isCadanganDepleted: Boolean,
+    isDeviceLocked: Boolean,
     onAddProduct: (Product) -> Unit,
     onIncrementCart: (String) -> Unit,
     onDecrementCart: (String) -> Unit,
@@ -530,7 +535,32 @@ private fun NormalPosCatalogPanel(
             .fillMaxSize()
             .testTag("pos_normal_catalog_panel")
     ) {
-        if (isCadanganDepleted) {
+        if (isDeviceLocked) {
+            item {
+                Surface(
+                    color = DangerRedContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.2.dp, DangerRed.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_device_locked_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.WarningAmber, contentDescription = null, tint = DangerRed)
+                        Text(
+                            text = CoinRuleHelper.DEVICE_LOCKED_MESSAGE,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = DangerRed
+                        )
+                    }
+                }
+            }
+        } else if (isCadanganDepleted) {
             item {
                 Surface(
                     color = DangerRedContainer,
@@ -894,6 +924,7 @@ private fun CustomPosModePanel(
     history: List<com.example.domain.model.CustomItemHistory>,
     cart: List<CartItem>,
     isCadanganDepleted: Boolean,
+    isDeviceLocked: Boolean,
     onAddCustom: (name: String, price: Long, qty: Int, unit: String) -> Unit,
     onIncrementCart: (String) -> Unit,
     onDecrementCart: (String) -> Unit,
@@ -922,7 +953,32 @@ private fun CustomPosModePanel(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        if (isCadanganDepleted) {
+        if (isDeviceLocked) {
+            item {
+                Surface(
+                    color = DangerRedContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.2.dp, DangerRed.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_device_locked_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.WarningAmber, contentDescription = null, tint = DangerRed)
+                        Text(
+                            text = CoinRuleHelper.DEVICE_LOCKED_MESSAGE,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = DangerRed
+                        )
+                    }
+                }
+            }
+        } else if (isCadanganDepleted) {
             item {
                 Surface(
                     color = DangerRedContainer,

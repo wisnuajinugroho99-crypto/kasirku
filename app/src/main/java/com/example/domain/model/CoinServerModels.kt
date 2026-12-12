@@ -28,6 +28,7 @@ enum class CoinErrorType {
     INVALID_PHONE,
     MAINTENANCE,
     CLIENT_BLOCKED,
+    DEVICE_LOCKED,
     NEXT_DAY_BLOCKED,
     INSUFFICIENT_COINS,
     OFFLINE_OR_TIMEOUT,
@@ -210,7 +211,8 @@ data class CoinUiState(
     val lastUpdatedLabel: String = "",
     val lastPackageSyncMs: Long = 0L,
     val pendingOfflineCoinCount: Int = 0,
-    val isCloudRegistered: Boolean = false
+    val isCloudRegistered: Boolean = false,
+    val isDeviceLocked: Boolean = false
 ) {
     val isPhoneConfirmed: Boolean get() = phone08.isNotBlank()
 }
@@ -268,6 +270,8 @@ object CoinRuleHelper {
     const val REGISTER_CLOUD_COIN_COST = 100
     const val ACTION_ADD_KARYAWAN = "ADD_KARYAWAN"
     const val ACTION_REGISTER_CLOUD = "REGISTER_CLOUD"
+    const val DEVICE_LOCKED_MESSAGE =
+        "Nomor ini sudah terdaftar dan terkunci di perangkat lain. Hubungi Admin untuk melakukan Reset Perangkat."
 
     fun shouldTriggerSetupForLowCoin(client: CoinClientStatus?): Boolean {
         if (client == null || client.isUnlimited) return false

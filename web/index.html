@@ -1716,9 +1716,76 @@
     const ADD_KARYAWAN_COIN_COST = 75;
     const REGISTER_CLOUD_COIN_COST = 100;
 
+    const DEVICE_LOCKED_MESSAGE = "Nomor ini sudah terdaftar dan terkunci di perangkat lain. Hubungi Admin untuk melakukan Reset Perangkat.";
+    let _cachedWebDeviceId = "";
+
+    function readWebCookie(name) {
+      try {
+        if (typeof document === "undefined" || !document.cookie) return "";
+        const parts = document.cookie.split(";");
+        for (const p of parts) {
+          const idx = p.indexOf("=");
+          if (idx <= 0) continue;
+          if (p.slice(0, idx).trim() === name) {
+            return decodeURIComponent(p.slice(idx + 1).trim());
+          }
+        }
+      } catch (_) {}
+      return "";
+    }
+
+    function writeWebCookie(name, value) {
+      try {
+        if (typeof document === "undefined") return;
+        document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=315360000; SameSite=Lax`;
+      } catch (_) {}
+    }
+
     class CoinServerConnector {
       constructor(config) {
         this.config = config;
+        this.deviceLocked = false;
+      }
+      static getOrCreateDeviceId() {
+        if (_cachedWebDeviceId) return _cachedWebDeviceId;
+        let id = "";
+        try {
+          id = String(safeStorageGet(STORAGE_KEYS.DEVICE_ID, "") || safeStorageGet("mahika_coin_device_id", "") || "").trim();
+        } catch (_) {}
+        if (!id) {
+          id = String(readWebCookie("kasirku_coin_device_id") || "").trim();
+        }
+        if (!id) {
+          try {
+            if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+              id = `DEV-${crypto.randomUUID()}`;
+            }
+          } catch (_) {}
+        }
+        if (!id) {
+          id = `DEV-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+        }
+        _cachedWebDeviceId = id;
+        try { safeStorageSet(STORAGE_KEYS.DEVICE_ID, id); } catch (_) {}
+        writeWebCookie("kasirku_coin_device_id", id);
+        return id;
+      }
+      getDeviceId() {
+        return CoinServerConnector.getOrCreateDeviceId();
+      }
+      isDeviceLocked() {
+        return Boolean(this.deviceLocked);
+      }
+      clearDeviceLock() {
+        this.deviceLocked = false;
+      }
+      static isDeviceLockedError(err) {
+        if (!err) return false;
+        if (typeof err === "string") return err.toUpperCase().includes("DEVICE_LOCKED");
+        const code = String(err?.code || err?.error_code || err?.errorCode || "").toUpperCase();
+        if (code.includes("DEVICE_LOCKED")) return true;
+        const msg = String(err?.message || err?.error || err?.details || err || "").toUpperCase();
+        return msg.includes("DEVICE_LOCKED");
       }
       static normalizePhone08(raw) {
         const digits = String(raw || "").replace(/\D/g, "");
@@ -1733,6 +1800,7 @@
         return n;
       }
       static isTransientOutage(err) {
+        if (CoinServerConnector.isDeviceLockedError(err)) return false;
         const msg = String(err?.message || err || "").toLowerCase();
         if (!navigator.onLine) return true;
         if (err?.name === "TypeError" || err?.name === "AbortError") return true;
@@ -1752,7 +1820,8 @@
         const headers = {
           Accept: "application/json",
           "X-Server-Code": this.config.serverCode,
-          "X-App-Signature": this.config.clientAccessKey
+          "X-App-Signature": this.config.clientAccessKey,
+          "X-Device-Id": this.getDeviceId()
         };
         if (includeContentType) headers["Content-Type"] = "application/json";
         const clientKey = String(state?.clientKey || this.config.apiClientKey || "").trim();
@@ -1777,9 +1846,16 @@
           let data = null;
           try { data = txt ? JSON.parse(txt) : null; } catch { data = txt; }
           if (!res.ok || data?.success === false || data?.ok === false) {
-            const msg = (data && (data.message || data.error || data.detail)) || `HTTP ${res.status}`;
-            const e = new Error(msg);
+            const errCode = String(data?.code || data?.error_code || "");
+            const rawMsg = (data && (data.message || data.error || data.detail)) || `HTTP ${res.status}`;
+            const e = new Error(rawMsg);
             e.httpStatus = res.status;
+            if (errCode) e.code = errCode;
+            if (CoinServerConnector.isDeviceLockedError(e)) {
+              this.deviceLocked = true;
+              e.code = "DEVICE_LOCKED";
+              e.message = DEVICE_LOCKED_MESSAGE;
+            }
             throw e;
           }
           return data;
@@ -1787,9 +1863,19 @@
           clearTimeout(timer);
         }
       }
+      assertNotDeviceLocked() {
+        if (this.deviceLocked) {
+          const e = new Error(DEVICE_LOCKED_MESSAGE);
+          e.code = "DEVICE_LOCKED";
+          throw e;
+        }
+      }
       async getStatus(rawPhone) {
         const phone = CoinServerConnector.normalizePhone08(rawPhone);
-        return this.requestJson(`/api/coin/status?no_wa=${encodeURIComponent(phone)}`, { method: "GET" });
+        const deviceId = this.getDeviceId();
+        const data = await this.requestJson(`/api/coin/status?no_wa=${encodeURIComponent(phone)}&p_device_id=${encodeURIComponent(deviceId)}`, { method: "GET" });
+        this.deviceLocked = false;
+        return data;
       }
       async getPackages() {
         const data = await this.requestJson("/api/coin/packages", { method: "GET" });
@@ -1797,6 +1883,7 @@
         return list.length ? list : FALLBACK_COIN_PACKAGES;
       }
       async consumeTransaction(rawPhone, refCode = "") {
+        this.assertNotDeviceLocked();
         const phone = CoinServerConnector.normalizePhone08(rawPhone);
         return this.requestJson("/api/coin/consume", {
           method: "POST",
@@ -1804,11 +1891,13 @@
             no_wa: phone,
             action_type: "TRANSAKSI",
             ref_code: refCode,
+            p_device_id: this.getDeviceId(),
             app_signature: this.config.clientAccessKey
           })
         });
       }
       async consumeExport(rawPhone, refCode = "") {
+        this.assertNotDeviceLocked();
         const phone = CoinServerConnector.normalizePhone08(rawPhone);
         return this.requestJson("/api/coin/consume", {
           method: "POST",
@@ -1816,11 +1905,13 @@
             no_wa: phone,
             action_type: "EKSPOR",
             ref_code: refCode,
+            p_device_id: this.getDeviceId(),
             app_signature: this.config.clientAccessKey
           })
         });
       }
       async consumeActionCoins(rawPhone, actionType, cost, refCode = "") {
+        this.assertNotDeviceLocked();
         const phone = CoinServerConnector.normalizePhone08(rawPhone);
         const res = await this.requestJson("/api/coin/consume-action", {
           method: "POST",
@@ -1829,24 +1920,39 @@
             action_type: String(actionType || "").trim().toUpperCase(),
             cost: Math.max(1, Number(cost || 1)),
             ref_code: refCode,
+            p_device_id: this.getDeviceId(),
             app_signature: this.config.clientAccessKey
           })
         });
         if (res && res.success === false) {
-          throw new Error(res.message || `Saldo Coin tidak mencukupi (${cost} Koin dibutuhkan).`);
+          const e = new Error(res.message || `Saldo Coin tidak mencukupi (${cost} Koin dibutuhkan).`);
+          if (res.code || res.error_code) e.code = res.code || res.error_code;
+          if (CoinServerConnector.isDeviceLockedError(e)) {
+            this.deviceLocked = true;
+            e.code = "DEVICE_LOCKED";
+            e.message = DEVICE_LOCKED_MESSAGE;
+          }
+          throw e;
         }
         return res;
       }
       async createOrder(rawPhone, packageId) {
+        this.assertNotDeviceLocked();
         const phone = CoinServerConnector.normalizePhone08(rawPhone);
         return this.requestJson("/api/coin/orders", {
           method: "POST",
           body: JSON.stringify({
             no_wa: phone,
             package_id: packageId,
+            p_device_id: this.getDeviceId(),
             app_signature: this.config.clientAccessKey
           })
         });
+      }
+      async getLogs(rawPhone, limit = 50) {
+        const phone = CoinServerConnector.normalizePhone08(rawPhone);
+        const deviceId = this.getDeviceId();
+        return this.requestJson(`/api/coin/logs?no_wa=${encodeURIComponent(phone)}&p_device_id=${encodeURIComponent(deviceId)}&limit=${Math.max(1, Math.min(200, Number(limit || 50)))}`, { method: "GET" });
       }
       subscribeOrderApproval(rawPhone, callbacks) {
         const phone = CoinServerConnector.normalizePhone08(rawPhone);
@@ -1916,7 +2022,15 @@
               clearInterval(timer);
               timer = null;
             }
-          } catch (_) {}
+          } catch (err) {
+            if (CoinServerConnector.isDeviceLockedError(err)) {
+              disposed = true;
+              if (timer) { clearInterval(timer); timer = null; }
+              if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+              if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+              callbacks.onDeviceLocked?.(err);
+            }
+          }
         };
 
         let configDebounceTimer = null;
@@ -1932,7 +2046,7 @@
           if (disposed || ws) return;
           try {
             const wsBase = this.getBaseUrl().replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
-            const sock = new WebSocket(`${wsBase}/ws/coin?no_wa=${encodeURIComponent(phone)}`);
+            const sock = new WebSocket(`${wsBase}/ws/coin?no_wa=${encodeURIComponent(phone)}&p_device_id=${encodeURIComponent(this.getDeviceId())}`);
             ws = sock;
             sock.onopen = () => {
               if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -2028,6 +2142,7 @@
       SESSION: "kasirku_web_session",
       LOYALTY_CONFIG: "kasirku_web_loyalty_config",
       COIN_WA: "kasirku_coin_wa_phone",
+      DEVICE_ID: "kasirku_coin_device_id",
       COIN_STATUS_CACHE: "kasirku_coin_status_cache",
       COIN_TOPUP_BASELINE: "kasirku_coin_topup_baseline",
       COIN_PKG_CACHE: "kasirku_coin_pkg_cache",
@@ -2153,6 +2268,10 @@
         for (const item of list) {
           try {
             if (item.kind === "COIN_CONSUME") {
+              if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+                remaining.push(item);
+                continue;
+              }
               await coinClient.consumeActionCoins(
                 item.phone,
                 item.actionType || "TRANSAKSI",
@@ -2170,7 +2289,10 @@
               remaining.push(item);
             }
           } catch (err) {
-            if (CoinServerConnector.isTransientOutage(err)) {
+            if (CoinServerConnector.isDeviceLockedError(err)) {
+              handleCoinDeviceLocked(err);
+              remaining.push(item);
+            } else if (CoinServerConnector.isTransientOutage(err)) {
               remaining.push(item);
             } else {
               if (item.kind === "COIN_CONSUME") {
@@ -2353,6 +2475,7 @@
       coinActiveOrder: null,
       coinBusy: false,
       coinError: "",
+      coinDeviceLocked: false,
       webEmbedUrl: initialWebEmbedUrl,
       isFlushingOutbox: false,
       cloudAutoSyncTimer: null,
@@ -2922,10 +3045,17 @@
       showAlert("owner-profile-alert", "");
       coinClient.getStatus(phone08).then((res) => {
         if (res) {
+          state.coinDeviceLocked = false;
+          state.coinError = "";
           state.coinStatus = res;
           try { safeStorageSet(STORAGE_KEYS.COIN_STATUS_CACHE, JSON.stringify(res)); } catch (_) {}
+          renderCoinSection();
         }
-      }).catch(() => {});
+      }).catch((err) => {
+        if (CoinServerConnector.isDeviceLockedError(err)) {
+          handleCoinDeviceLocked(err);
+        }
+      });
       routeViews();
     }
 
@@ -3225,20 +3355,31 @@
       if (!state.coinPhone) {
         throw new Error("No. WA Client belum dikonfirmasi. Lengkapi Profil Toko terlebih dahulu.");
       }
+      if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+        throw new Error(DEVICE_LOCKED_MESSAGE);
+      }
       if (isCloudRegisteredForPhone(state.coinPhone)) {
         return { alreadyRegistered: true, coinsCharged: 0 };
       }
-      const res = await coinClient.consumeActionCoins(
-        state.coinPhone,
-        "REGISTER_CLOUD",
-        REGISTER_CLOUD_COIN_COST,
-        `REG-CLOUD-WEB-${state.coinPhone}`
-      );
-      markCloudRegisteredForPhone(state.coinPhone);
-      if (res?.client) {
-        state.coinStatus = { ...(state.coinStatus || {}), client: { ...(state.coinStatus?.client || {}), ...res.client } };
+      try {
+        const res = await coinClient.consumeActionCoins(
+          state.coinPhone,
+          "REGISTER_CLOUD",
+          REGISTER_CLOUD_COIN_COST,
+          `REG-CLOUD-WEB-${state.coinPhone}`
+        );
+        markCloudRegisteredForPhone(state.coinPhone);
+        if (res?.client) {
+          state.coinStatus = { ...(state.coinStatus || {}), client: { ...(state.coinStatus?.client || {}), ...res.client } };
+        }
+        return { alreadyRegistered: Boolean(res?.already_registered), coinsCharged: Number(res?.coins_charged || 0) };
+      } catch (err) {
+        if (CoinServerConnector.isDeviceLockedError(err)) {
+          handleCoinDeviceLocked(err);
+          throw new Error(DEVICE_LOCKED_MESSAGE);
+        }
+        throw err;
       }
-      return { alreadyRegistered: Boolean(res?.already_registered), coinsCharged: Number(res?.coins_charged || 0) };
     }
 
     function useDefaultHostingUrl() {
@@ -3926,6 +4067,10 @@
     }
 
     function openSplitOrderModal() {
+      if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+        showAlert("app-toast", DEVICE_LOCKED_MESSAGE, "error");
+        return;
+      }
       if (isCadanganDepleted(state.coinStatus?.client)) {
         showAlert("app-toast", "Koin Cadangan habis (0). Pembelian terkunci sampai isi ulang atau Unlimited aktif.", "error");
         return;
@@ -4130,8 +4275,28 @@
       return Number(c.coin_cadangan || 0) <= 0;
     }
 
+    function handleCoinDeviceLocked(err) {
+      if (!CoinServerConnector.isDeviceLockedError(err) && !state.coinDeviceLocked && !coinClient.isDeviceLocked()) {
+        return false;
+      }
+      const wasLocked = state.coinDeviceLocked;
+      state.coinDeviceLocked = true;
+      state.coinError = DEVICE_LOCKED_MESSAGE;
+      showAlert("coin-center-alert", DEVICE_LOCKED_MESSAGE, "error");
+      showAlert("app-toast", DEVICE_LOCKED_MESSAGE, "error");
+      if (!wasLocked) {
+        pushHeaderNotification("Perangkat Terkunci (DEVICE_LOCKED)", DEVICE_LOCKED_MESSAGE, "error", "PUSAT_COIN");
+      }
+      renderCoinSection();
+      return true;
+    }
+
     async function submitCheckout(orderMode = "Bayar Langsung", fullDpDecision = "") {
       if (state.coinBusy) return;
+      if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+        showAlert("app-toast", DEVICE_LOCKED_MESSAGE, "error");
+        return;
+      }
       if (isCadanganDepleted(state.coinStatus?.client)) {
         showAlert("app-toast", "Koin Cadangan habis (0). Pembelian terkunci sementara — silakan isi ulang koin atau beli paket Unlimited di Pusat Coin.", "error");
         return;
@@ -4219,6 +4384,10 @@
           try {
             await coinClient.consumeTransaction(state.coinPhone, trxId);
           } catch (coinErr) {
+            if (CoinServerConnector.isDeviceLockedError(coinErr)) {
+              handleCoinDeviceLocked(coinErr);
+              throw new Error(DEVICE_LOCKED_MESSAGE);
+            }
             if (CoinServerConnector.isTransientOutage(coinErr)) {
               ResilientWebSyncEngine.enqueue({
                 kind: "COIN_CONSUME",
@@ -4294,11 +4463,14 @@
         }
         openReceiptModal(savedTrx);
       } catch (err) {
-        showAlert("app-toast", `Transaksi dibatalkan: ${err.message}`, "error");
+        if (!CoinServerConnector.isDeviceLockedError(err)) {
+          showAlert("app-toast", `Transaksi dibatalkan: ${err.message}`, "error");
+        }
       } finally {
         state.coinBusy = false;
         if (btnPay) btnPay.disabled = false;
         if (btnSplit) btnSplit.disabled = false;
+        renderCoinSection();
       }
     }
 
@@ -4981,6 +5153,9 @@
       state.coinBusy = true;
       try {
         if (isNew) {
+          if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+            throw new Error(DEVICE_LOCKED_MESSAGE);
+          }
           if (!state.coinPhone) throw new Error("No. WA Client belum aktif di Profil Toko.");
           const ref = `EMP-${Date.now()}`;
           await coinClient.consumeActionCoins(state.coinPhone, "ADD_KARYAWAN", ADD_KARYAWAN_COIN_COST, ref);
@@ -5007,7 +5182,12 @@
         if (isNew) refreshCoinStatus(false);
         showAlert("app-toast", isNew ? `Karyawan '${nama}' ditambahkan (75 Koin terpotong).` : `Karyawan '${nama}' diperbarui.`, "success");
       } catch (err) {
-        alert(err.message);
+        if (CoinServerConnector.isDeviceLockedError(err)) {
+          handleCoinDeviceLocked(err);
+          alert(DEVICE_LOCKED_MESSAGE);
+        } else {
+          alert(err.message);
+        }
       } finally {
         state.coinBusy = false;
       }
@@ -5045,6 +5225,7 @@
       try {
         state.orderApprovalUnsub = coinClient.subscribeOrderApproval(state.coinPhone, {
           onStatusUpdate: (statusRes) => {
+            state.coinDeviceLocked = false;
             state.coinStatus = statusRes;
             state.coinError = "";
             evaluateCoinSnapshotRules(statusRes);
@@ -5060,6 +5241,9 @@
           },
           onConfigUpdate: () => {
             void syncCoinPackagesDaily(true);
+          },
+          onDeviceLocked: (err) => {
+            handleCoinDeviceLocked(err);
           }
         });
       } catch (_) {}
@@ -5330,19 +5514,24 @@
       state.coinBusy = true;
       if (btnCenter) { btnCenter.disabled = true; btnCenter.textContent = "Memuat..."; }
       try {
-        await ResilientWebSyncEngine.flush();
         const statusRes = await coinClient.getStatus(state.coinPhone);
+        state.coinDeviceLocked = false;
         state.coinStatus = statusRes;
         state.coinError = "";
+        await ResilientWebSyncEngine.flush();
         evaluateCoinSnapshotRules(statusRes);
         await syncCoinPackagesDaily(navigator.onLine, false);
         if (showFeedback) {
           showAlert("coin-center-alert", "Status Coin berhasil diperbarui dan tersimpan aman.", "success");
         }
       } catch (err) {
-        state.coinError = err.message || "Gagal terhubung ke Coin Server.";
-        if (showFeedback) {
-          showAlert("coin-center-alert", state.coinError, "warn");
+        if (CoinServerConnector.isDeviceLockedError(err)) {
+          handleCoinDeviceLocked(err);
+        } else {
+          state.coinError = err.message || "Gagal terhubung ke Coin Server.";
+          if (showFeedback) {
+            showAlert("coin-center-alert", state.coinError, "warn");
+          }
         }
       } finally {
         state.coinBusy = false;
@@ -5395,6 +5584,11 @@
 
     async function createCoinOrder(packageId) {
       if (state.coinBusy) return;
+      if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+        showAlert("coin-center-alert", DEVICE_LOCKED_MESSAGE, "error");
+        showAlert("app-toast", DEVICE_LOCKED_MESSAGE, "error");
+        return;
+      }
       if (!state.coinPhone) {
         showAlert("coin-center-alert", "Masukkan dan simpan nomor WhatsApp (08...) terlebih dahulu.", "error");
         return;
@@ -5411,7 +5605,11 @@
         showAlert("coin-center-alert", `Order ${order.order_code || ""} berhasil dibuat. Silakan selesaikan pembayaran.`, "success");
         syncOrderApprovalSubscription();
       } catch (err) {
-        showAlert("coin-center-alert", `Gagal membuat order: ${err.message}`, "error");
+        if (CoinServerConnector.isDeviceLockedError(err)) {
+          handleCoinDeviceLocked(err);
+        } else {
+          showAlert("coin-center-alert", `Gagal membuat order: ${err.message}`, "error");
+        }
       } finally {
         state.coinBusy = false;
         renderCoinSection();
@@ -5561,6 +5759,10 @@
 
     async function exportHistoryEkonomPro(format = "csv") {
       if (state.coinBusy) return;
+      if (state.coinDeviceLocked || coinClient.isDeviceLocked()) {
+        showAlert("app-toast", DEVICE_LOCKED_MESSAGE, "error");
+        return;
+      }
       if (!state.coinPhone) {
         showAlert("app-toast", "Konfirmasi nomor WhatsApp (08...) di Menu Pusat Coin sebelum ekspor.", "error");
         switchTab("coin");
@@ -5577,6 +5779,10 @@
           try {
             await coinClient.consumeExport(state.coinPhone, refCode);
           } catch (err) {
+            if (CoinServerConnector.isDeviceLockedError(err)) {
+              handleCoinDeviceLocked(err);
+              return;
+            }
             if (CoinServerConnector.isTransientOutage(err)) {
               ResilientWebSyncEngine.enqueue({
                 kind: "COIN_CONSUME",
@@ -5707,30 +5913,47 @@
       if (unlBadge) unlBadge.classList.toggle("hidden", !isUnlimited);
       updateHeaderPendingBadge();
 
-      // Update POS 0-cadangan guard & action buttons
+      // Update POS 0-cadangan / device-locked guard & action buttons
+      const isDeviceLocked = Boolean(state.coinDeviceLocked || coinClient.isDeviceLocked());
       const cadDepleted = isCadanganDepleted(c);
-      document.getElementById("pos-cadangan-depleted-alert")?.classList.toggle("hidden", !cadDepleted);
+      const posGuardEl = document.getElementById("pos-cadangan-depleted-alert");
+      if (posGuardEl) {
+        posGuardEl.classList.toggle("hidden", !(cadDepleted || isDeviceLocked));
+        posGuardEl.textContent = isDeviceLocked
+          ? DEVICE_LOCKED_MESSAGE
+          : "Koin Cadangan habis (0). Pembelian terkunci sementara — silakan isi ulang koin atau aktifkan Unlimited di Pusat Coin.";
+      }
       const btnPay = document.getElementById("btn-pos-checkout");
       const btnSplit = document.getElementById("btn-pos-split");
-      if (btnPay) btnPay.disabled = state.coinBusy || cadDepleted;
-      if (btnSplit) btnSplit.disabled = state.coinBusy || cadDepleted;
+      const btnCsv = document.getElementById("btn-export-history-csv");
+      const btnXls = document.getElementById("btn-export-history-xlsx");
+      if (btnPay) btnPay.disabled = state.coinBusy || cadDepleted || isDeviceLocked;
+      if (btnSplit) btnSplit.disabled = state.coinBusy || cadDepleted || isDeviceLocked;
+      if (btnCsv) btnCsv.disabled = state.coinBusy || isDeviceLocked;
+      if (btnXls) btnXls.disabled = state.coinBusy || isDeviceLocked;
 
       // Slim contextual Dashboard alert: hidden by default; only appears when low coin warning/exhausted (or Cloud outbox)
       const slimAlert = document.getElementById("dash-coin-slim-alert");
       if (slimAlert) {
         let html = "";
+        if (isDeviceLocked) {
+          html += `<div class="alert alert-error" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span><strong>Perangkat Terkunci:</strong> ${esc(DEVICE_LOCKED_MESSAGE)}</span>
+            <button type="button" class="btn btn-danger btn-sm" onclick="switchTab('coin')">Cek Pusat Coin</button>
+          </div>`;
+        }
         if (state.storageMode === "CLOUD" && outboxCount > 0) {
           html += `<div class="alert alert-warn" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <span><strong>${outboxCount} data offline</strong> menunggu sinkron otomatis ke Cloud saat koneksi pulih.</span>
             <button type="button" class="btn btn-outline btn-sm" onclick="syncAll(true)">Sinkron Sekarang</button>
           </div>`;
         }
-        if (cadDepleted || isBlocked) {
+        if (!isDeviceLocked && (cadDepleted || isBlocked)) {
           html += `<div class="alert alert-error" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <span>Koin Cadangan habis — pembelian terkunci sementara sampai isi ulang atau Unlimited aktif di Pusat Coin.</span>
             <button type="button" class="btn btn-danger btn-sm" onclick="switchTab('coin')">Buka Pusat Coin</button>
           </div>`;
-        } else if (isLow) {
+        } else if (!isDeviceLocked && isLow) {
           html += `<div class="alert alert-warn" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <span>Saldo Koin Free menipis (${freeCoins} free). Segera top-up di Pusat Coin.</span>
             <button type="button" class="btn btn-primary btn-sm" onclick="switchTab('coin')">Isi Koin</button>
@@ -5739,8 +5962,12 @@
         slimAlert.innerHTML = html;
       }
 
+      if (isDeviceLocked) {
+        showAlert("coin-center-alert", DEVICE_LOCKED_MESSAGE, "error");
+      }
+
       // Pusat Coin Hero & Stat Cards
-      setText("pc-headline", !state.coinPhone ? "Konfirmasi Nomor WA (08...)" : isUnlimited ? "Unlimited Coin Aktif" : `${totalCoins.toLocaleString("id-ID")} Total Coin Tersedia`);
+      setText("pc-headline", isDeviceLocked ? "Perangkat Terkunci (DEVICE_LOCKED)" : !state.coinPhone ? "Konfirmasi Nomor WA (08...)" : isUnlimited ? "Unlimited Coin Aktif" : `${totalCoins.toLocaleString("id-ID")} Total Coin Tersedia`);
       setText("pc-sync-meta", state.coinLastPkgSyncMs
         ? `Harga paket disinkronkan: ${new Date(state.coinLastPkgSyncMs).toLocaleString("id-ID")}`
         : "Sinkron harga paket otomatis minimal 1x per hari");
@@ -5807,7 +6034,7 @@
               </div>`;
           const btnHtml = isNego
             ? `<button type="button" class="btn btn-danger" style="width:100%;" data-pkg-order-btn="${esc(pkg.id)}" onclick='openAdminWaForOrder("", ${JSON.stringify(pkg.name)}, 0)'>Chat Admin WA</button>`
-            : `<button type="button" class="btn btn-primary" style="width:100%;" data-pkg-order-btn="${esc(pkg.id)}" ${state.coinBusy ? "disabled" : ""} onclick='createCoinOrder(${JSON.stringify(pkg.id)})'>${state.coinBusy ? "Memproses..." : "Buat Order"}</button>`;
+            : `<button type="button" class="btn btn-primary" style="width:100%;" data-pkg-order-btn="${esc(pkg.id)}" ${state.coinBusy || isDeviceLocked ? "disabled" : ""} onclick='createCoinOrder(${JSON.stringify(pkg.id)})'>${isDeviceLocked ? "Perangkat Terkunci" : state.coinBusy ? "Memproses..." : "Buat Order"}</button>`;
           const highlighted = state.promoHighlightPackageId && state.promoHighlightPackageId === pkg.id ? "promo-highlight" : "";
           return `<div id="coin-pkg-${esc(pkg.id)}" class="coin-pkg-card ${isNego ? "featured" : ""} ${highlighted}">
             <div>

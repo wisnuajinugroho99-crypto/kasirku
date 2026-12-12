@@ -60,10 +60,29 @@ export interface CoinOrderApprovalNotice {
   total_coins?: number;
 }
 
+export interface CoinMutationLog {
+  id?: string | number;
+  no_wa: string;
+  ref_code: string;
+  action_type: string;
+  coins_delta: number;
+  note: string;
+  device_id?: string;
+  created_at?: string;
+}
+
+export interface CoinLogsPayload {
+  ok?: boolean;
+  no_wa: string;
+  device_id?: string;
+  logs: CoinMutationLog[];
+}
+
 export interface CoinOrderApprovalCallbacks {
   onStatusUpdate: (statusData: CoinStatusPayload) => void;
   onOrderApproved?: (notice: CoinOrderApprovalNotice) => void;
   onConfigUpdate?: () => void;
+  onDeviceLocked?: (error: CoinServerError) => void;
 }
 
 export interface CoinPackageItem {
@@ -112,13 +131,23 @@ export interface CoinCreateOrderPayload {
   message?: string;
 }
 
+export type CoinRpcName =
+  | 'rpc_client_get_status'
+  | 'rpc_client_consume_coins'
+  | 'rpc_client_create_order'
+  | 'rpc_client_get_logs';
+
 export type CoinErrorCode =
   | 'INVALID_PHONE'
+  | 'DEVICE_LOCKED'
   | 'MAINTENANCE'
   | 'BLOCKED'
   | 'COINS_EXHAUSTED'
   | 'OFFLINE'
   | 'SERVER_ERROR';
+
+export const DEVICE_LOCKED_MESSAGE =
+  'Nomor ini sudah terdaftar dan terkunci di perangkat lain. Hubungi Admin untuk melakukan Reset Perangkat.';
 
 export class CoinServerError extends Error {
   readonly code: CoinErrorCode;
@@ -213,6 +242,51 @@ export const FALLBACK_COIN_PACKAGES: CoinPackageItem[] = [
   },
 ];
 
+const DEVICE_ID_STORAGE_KEY = 'kasirku_coin_device_id';
+const LEGACY_DEVICE_ID_STORAGE_KEY = 'mahika_coin_device_id';
+const DEVICE_ID_COOKIE_NAME = 'kasirku_coin_device_id';
+let inMemoryDeviceId = '';
+
+function readCookie(name: string): string {
+  try {
+    if (typeof document === 'undefined' || !document.cookie) return '';
+    const parts = document.cookie.split(';');
+    for (const part of parts) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === name) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  } catch {
+    // Ignore cookie read errors
+  }
+  return '';
+}
+
+function writeCookie(name: string, value: string): void {
+  try {
+    if (typeof document === 'undefined') return;
+    document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=315360000; SameSite=Lax`;
+  } catch {
+    // Ignore cookie write errors
+  }
+}
+
+function generateDeviceId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `DEV-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Ignore crypto fallback
+  }
+  const ts = Date.now().toString(36).toUpperCase();
+  const rand = Math.random().toString(36).slice(2, 10).toUpperCase();
+  return `DEV-${ts}-${rand}`;
+}
+
 function readEnv(key: keyof typeof FALLBACK_COIN_CONFIG, envKey: string): string {
   const metaEnv =
     typeof import.meta !== 'undefined' &&
@@ -225,6 +299,7 @@ function readEnv(key: keyof typeof FALLBACK_COIN_CONFIG, envKey: string): string
 
 export class CoinServerConnector {
   readonly config: CoinConnectorConfig;
+  private deviceLocked = false;
 
   constructor(config: CoinConnectorConfig) {
     this.config = {
@@ -233,6 +308,92 @@ export class CoinServerConnector {
       apiBaseUrl: (config.apiBaseUrl || FALLBACK_COIN_CONFIG.apiBaseUrl).trim().replace(/\/+$/, ''),
       apiClientKey: (config.apiClientKey || FALLBACK_COIN_CONFIG.apiClientKey).trim(),
     };
+  }
+
+  static getOrCreateDeviceId(): string {
+    if (inMemoryDeviceId) return inMemoryDeviceId;
+
+    let stored = '';
+    try {
+      if (typeof localStorage !== 'undefined') {
+        stored = (
+          localStorage.getItem(DEVICE_ID_STORAGE_KEY) ||
+          localStorage.getItem(LEGACY_DEVICE_ID_STORAGE_KEY) ||
+          ''
+        ).trim();
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+
+    if (!stored) {
+      stored = readCookie(DEVICE_ID_COOKIE_NAME).trim();
+    }
+
+    if (!stored) {
+      stored = generateDeviceId();
+    }
+
+    inMemoryDeviceId = stored;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(DEVICE_ID_STORAGE_KEY, stored);
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+    writeCookie(DEVICE_ID_COOKIE_NAME, stored);
+    return stored;
+  }
+
+  getDeviceId(): string {
+    return CoinServerConnector.getOrCreateDeviceId();
+  }
+
+  isDeviceLocked(): boolean {
+    return this.deviceLocked;
+  }
+
+  clearDeviceLock(): void {
+    this.deviceLocked = false;
+  }
+
+  static isDeviceLockedError(err: unknown): boolean {
+    if (!err) return false;
+    if (err instanceof CoinServerError && err.code === 'DEVICE_LOCKED') {
+      return true;
+    }
+    if (typeof err === 'string') {
+      return err.toUpperCase().includes('DEVICE_LOCKED');
+    }
+    if (typeof err === 'object') {
+      const rec = err as Record<string, unknown>;
+      const combined = [rec.code, rec.error_code, rec.errorCode, rec.message, rec.error, rec.details]
+        .filter((v) => v != null)
+        .map(String)
+        .join(' ');
+      if (combined.toUpperCase().includes('DEVICE_LOCKED')) {
+        return true;
+      }
+    }
+    return String(err).toUpperCase().includes('DEVICE_LOCKED');
+  }
+
+  static isTransientOutage(err: unknown): boolean {
+    if (CoinServerConnector.isDeviceLockedError(err)) return false;
+    if (err instanceof CoinServerError) {
+      return err.code === 'OFFLINE';
+    }
+    const msg =
+      err && typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message || '').toLowerCase()
+        : String(err || '').toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('network') ||
+      msg.includes('timeout') ||
+      msg.includes('fetcherror')
+    );
   }
 
   static normalizePhone08(raw: string): string {
@@ -273,11 +434,18 @@ export class CoinServerConnector {
       : '';
   }
 
+  private assertNotDeviceLocked(): void {
+    if (this.deviceLocked) {
+      throw new CoinServerError('DEVICE_LOCKED', DEVICE_LOCKED_MESSAGE);
+    }
+  }
+
   private buildHeaders(includeContentType = true): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'X-Server-Code': this.config.serverCode,
       'X-App-Signature': this.config.clientAccessKey,
+      'X-Device-Id': this.getDeviceId(),
     };
     if (includeContentType) {
       headers['Content-Type'] = 'application/json';
@@ -310,13 +478,19 @@ export class CoinServerConnector {
       parsed = { message: text };
     }
     if (!res.ok || parsed.ok === false || parsed.success === false) {
+      const code = String(parsed.code || parsed.error_code || '');
       const msg = String(parsed.message || parsed.error || `HTTP ${res.status}`);
-      throw this.mapError(new Error(msg));
+      const errObj = code ? { code, message: msg } : new Error(msg);
+      throw this.mapError(errObj);
     }
     return parsed as T;
   }
 
   private mapError(error: unknown): CoinServerError {
+    if (CoinServerConnector.isDeviceLockedError(error)) {
+      this.deviceLocked = true;
+      return new CoinServerError('DEVICE_LOCKED', DEVICE_LOCKED_MESSAGE);
+    }
     if (error instanceof CoinServerError) return error;
     const rawMsg =
       error && typeof error === 'object' && 'message' in error
@@ -456,10 +630,12 @@ export class CoinServerConnector {
 
   async getStatus(rawPhone: string): Promise<CoinStatusPayload> {
     const phone = CoinServerConnector.normalizePhone08(rawPhone);
+    const deviceId = this.getDeviceId();
     const data = await this.requestJson<Record<string, unknown>>(
-      `/api/coin/status?no_wa=${encodeURIComponent(phone)}`,
+      `/api/coin/status?no_wa=${encodeURIComponent(phone)}&p_device_id=${encodeURIComponent(deviceId)}`,
       { method: 'GET' }
     );
+    this.deviceLocked = false;
     return this.normalizeStatusPayload(data, phone);
   }
 
@@ -484,6 +660,7 @@ export class CoinServerConnector {
   }
 
   async consumeTransaction(rawPhone: string, refCode = ''): Promise<CoinConsumePayload> {
+    this.assertNotDeviceLocked();
     const phone = CoinServerConnector.normalizePhone08(rawPhone);
     const data = await this.requestJson<Record<string, unknown>>('/api/coin/consume', {
       method: 'POST',
@@ -491,6 +668,7 @@ export class CoinServerConnector {
         no_wa: phone,
         action_type: 'TRANSAKSI',
         ref_code: refCode,
+        p_device_id: this.getDeviceId(),
         app_signature: this.config.clientAccessKey,
       }),
     });
@@ -498,6 +676,7 @@ export class CoinServerConnector {
   }
 
   async consumeExport(rawPhone: string, refCode = ''): Promise<CoinConsumePayload> {
+    this.assertNotDeviceLocked();
     const phone = CoinServerConnector.normalizePhone08(rawPhone);
     const data = await this.requestJson<Record<string, unknown>>('/api/coin/consume', {
       method: 'POST',
@@ -505,6 +684,7 @@ export class CoinServerConnector {
         no_wa: phone,
         action_type: 'EKSPOR',
         ref_code: refCode,
+        p_device_id: this.getDeviceId(),
         app_signature: this.config.clientAccessKey,
       }),
     });
@@ -525,6 +705,7 @@ export class CoinServerConnector {
     cost: number,
     refCode = ''
   ): Promise<CoinConsumePayload> {
+    this.assertNotDeviceLocked();
     const phone = CoinServerConnector.normalizePhone08(rawPhone);
     const cleanCost = Math.max(1, Math.floor(cost));
     const data = await this.requestJson<Record<string, unknown>>('/api/coin/consume-action', {
@@ -534,6 +715,7 @@ export class CoinServerConnector {
         action_type: actionType.trim().toUpperCase(),
         cost: cleanCost,
         ref_code: refCode,
+        p_device_id: this.getDeviceId(),
         app_signature: this.config.clientAccessKey,
       }),
     });
@@ -547,8 +729,9 @@ export class CoinServerConnector {
   ): CoinConsumePayload {
     const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     if (obj.success === false) {
+      const code = String(obj.code || obj.error_code || '');
       const msg = String(obj.message || obj.error || 'Saldo Coin tidak mencukupi.');
-      throw this.mapError(new Error(msg));
+      throw this.mapError(code ? { code, message: msg } : new Error(msg));
     }
     return {
       success: obj.success !== false,
@@ -563,6 +746,7 @@ export class CoinServerConnector {
   }
 
   async createOrder(rawPhone: string, packageId: string): Promise<CoinCreateOrderPayload> {
+    this.assertNotDeviceLocked();
     const phone = CoinServerConnector.normalizePhone08(rawPhone);
     const cleanPkgId = String(packageId || '').trim();
     if (!cleanPkgId) {
@@ -573,6 +757,7 @@ export class CoinServerConnector {
       body: JSON.stringify({
         no_wa: phone,
         package_id: cleanPkgId,
+        p_device_id: this.getDeviceId(),
         app_signature: this.config.clientAccessKey,
       }),
     });
@@ -606,6 +791,98 @@ export class CoinServerConnector {
     };
   }
 
+  async getLogs(rawPhone: string, limit = 50): Promise<CoinLogsPayload> {
+    const phone = CoinServerConnector.normalizePhone08(rawPhone);
+    const cleanLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const deviceId = this.getDeviceId();
+    const obj = await this.requestJson<Record<string, unknown>>(
+      `/api/coin/logs?no_wa=${encodeURIComponent(phone)}&p_device_id=${encodeURIComponent(deviceId)}&limit=${cleanLimit}`,
+      { method: 'GET' }
+    );
+    const rawLogs = Array.isArray(obj.logs) ? obj.logs : [];
+    const logs: CoinMutationLog[] = rawLogs.map((entry) => {
+      const rec = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+      return {
+        id: rec.id != null ? String(rec.id) : undefined,
+        no_wa: String(rec.no_wa ?? phone),
+        ref_code: String(rec.ref_code ?? ''),
+        action_type: String(rec.action_type ?? ''),
+        coins_delta: Number(rec.coins_delta ?? 0),
+        note: String(rec.note ?? ''),
+        device_id: rec.device_id ? String(rec.device_id) : undefined,
+        created_at: rec.created_at ? String(rec.created_at) : undefined,
+      };
+    });
+    return {
+      ok: obj.ok !== false,
+      no_wa: phone,
+      device_id: deviceId,
+      logs,
+    };
+  }
+
+  async callRpc(
+    rpcName: CoinRpcName,
+    params: {
+      p_no_wa?: string;
+      no_wa?: string;
+      p_action_type?: string;
+      p_cost?: number;
+      p_ref_code?: string;
+      p_package_id?: string;
+      p_limit?: number;
+      p_device_id?: string;
+    }
+  ): Promise<unknown> {
+    const rawPhone = String(params.p_no_wa || params.no_wa || '');
+    switch (rpcName) {
+      case 'rpc_client_get_status':
+        return this.getStatus(rawPhone);
+      case 'rpc_client_consume_coins': {
+        const actionType = String(params.p_action_type || 'TRANSAKSI').trim().toUpperCase();
+        const refCode = String(params.p_ref_code || '');
+        if (actionType === 'TRANSAKSI') {
+          return this.consumeTransaction(rawPhone, refCode);
+        }
+        if (actionType === 'EKSPOR') {
+          return this.consumeExport(rawPhone, refCode);
+        }
+        return this.consumeActionCoins(rawPhone, actionType, Number(params.p_cost ?? 1), refCode);
+      }
+      case 'rpc_client_create_order':
+        return this.createOrder(rawPhone, String(params.p_package_id || ''));
+      case 'rpc_client_get_logs':
+        return this.getLogs(rawPhone, Number(params.p_limit ?? 50));
+    }
+  }
+
+  rpcClientGetStatus(rawPhone: string): Promise<CoinStatusPayload> {
+    return this.getStatus(rawPhone);
+  }
+
+  rpcClientConsumeCoins(
+    rawPhone: string,
+    actionType = 'TRANSAKSI',
+    cost = 1,
+    refCode = ''
+  ): Promise<CoinConsumePayload> {
+    return this.callRpc('rpc_client_consume_coins', {
+      p_no_wa: rawPhone,
+      p_action_type: actionType,
+      p_cost: cost,
+      p_ref_code: refCode,
+      p_device_id: this.getDeviceId(),
+    }) as Promise<CoinConsumePayload>;
+  }
+
+  rpcClientCreateOrder(rawPhone: string, packageId: string): Promise<CoinCreateOrderPayload> {
+    return this.createOrder(rawPhone, packageId);
+  }
+
+  rpcClientGetLogs(rawPhone: string, limit = 50): Promise<CoinLogsPayload> {
+    return this.getLogs(rawPhone, limit);
+  }
+
   subscribeOrderApproval(
     rawPhone: string,
     callbacks: CoinOrderApprovalCallbacks
@@ -637,6 +914,22 @@ export class CoinServerConnector {
         }
       } catch {
         // Ignore storage quota errors
+      }
+    };
+
+    const stopAll = () => {
+      disposed = true;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // Ignore close error
+        }
+        socket = null;
       }
     };
 
@@ -692,7 +985,15 @@ export class CoinServerConnector {
           clearInterval(timer);
           timer = null;
         }
-      } catch {
+      } catch (err) {
+        if (CoinServerConnector.isDeviceLockedError(err)) {
+          stopAll();
+          callbacks.onDeviceLocked?.(
+            err instanceof CoinServerError
+              ? err
+              : new CoinServerError('DEVICE_LOCKED', DEVICE_LOCKED_MESSAGE)
+          );
+        }
         // Keep silent during transient outages so UI remains responsive
       }
     };
@@ -702,7 +1003,9 @@ export class CoinServerConnector {
         const wsBase = this.config.apiBaseUrl
           .replace(/^https:\/\//i, 'wss://')
           .replace(/^http:\/\//i, 'ws://');
-        socket = new WebSocket(`${wsBase}/ws/coin?no_wa=${encodeURIComponent(phone)}`);
+        socket = new WebSocket(
+          `${wsBase}/ws/coin?no_wa=${encodeURIComponent(phone)}&p_device_id=${encodeURIComponent(this.getDeviceId())}`
+        );
         socket.onmessage = (event) => {
           if (disposed || typeof event.data !== 'string') return;
           try {
@@ -758,19 +1061,7 @@ export class CoinServerConnector {
     void syncNow();
 
     return () => {
-      disposed = true;
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
-      }
-      if (socket) {
-        try {
-          socket.close();
-        } catch {
-          // Ignore close error
-        }
-        socket = null;
-      }
+      stopAll();
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onFocus);
       }

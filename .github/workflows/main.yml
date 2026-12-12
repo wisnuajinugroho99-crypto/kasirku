@@ -35,18 +35,50 @@ jobs:
           SECRET_API_BASE_URL: ${{ secrets.API_BASE_URL }}
           SECRET_API_CLIENT_KEY: ${{ secrets.API_CLIENT_KEY }}
           SECRET_VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          SECRET_VITE_SERVER_CODE: ${{ secrets.VITE_SERVER_CODE }}
+          SECRET_VITE_APP_SIGNATURE: ${{ secrets.VITE_APP_SIGNATURE }}
         run: |
-          cp .env.example .env
-          if [ -n "$SECRET_API_BASE_URL" ]; then
-            sed -i "s|^API_BASE_URL=.*|API_BASE_URL=${SECRET_API_BASE_URL}|" .env
-            sed -i "s|^VITE_API_BASE_URL=.*|VITE_API_BASE_URL=${SECRET_API_BASE_URL}|" .env
-          fi
-          if [ -n "$SECRET_VITE_API_BASE_URL" ]; then
-            sed -i "s|^VITE_API_BASE_URL=.*|VITE_API_BASE_URL=${SECRET_VITE_API_BASE_URL}|" .env
-          fi
-          if [ -n "$SECRET_API_CLIENT_KEY" ]; then
-            sed -i "s|^API_CLIENT_KEY=.*|API_CLIENT_KEY=${SECRET_API_CLIENT_KEY}|" .env
-          fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          lines = Path('.env.example').read_text(encoding='utf-8').splitlines()
+          updates = {}
+          api_base = os.environ.get('SECRET_API_BASE_URL', '').strip()
+          vite_base = os.environ.get('SECRET_VITE_API_BASE_URL', '').strip()
+          client_key = os.environ.get('SECRET_API_CLIENT_KEY', '').strip()
+          server_code = os.environ.get('SECRET_VITE_SERVER_CODE', '').strip()
+          app_sig = os.environ.get('SECRET_VITE_APP_SIGNATURE', '').strip()
+
+          if api_base:
+              updates['API_BASE_URL'] = api_base.rstrip('/')
+              updates['VITE_API_BASE_URL'] = api_base.rstrip('/')
+          if vite_base:
+              updates['VITE_API_BASE_URL'] = vite_base.rstrip('/')
+          if client_key:
+              updates['API_CLIENT_KEY'] = client_key
+          if server_code:
+              updates['VITE_SERVER_CODE'] = server_code
+          if app_sig:
+              updates['VITE_APP_SIGNATURE'] = app_sig
+
+          out = []
+          seen = set()
+          for line in lines:
+              stripped = line.strip()
+              if stripped and not stripped.startswith('#') and '=' in line:
+                  k = line.split('=', 1)[0].strip()
+                  if k in updates:
+                      out.append(f"{k}={updates[k]}")
+                      seen.add(k)
+                      continue
+              out.append(line)
+          for k, v in updates.items():
+              if k not in seen:
+                  out.append(f"{k}={v}")
+
+          Path('.env').write_text('\n'.join(out) + '\n', encoding='utf-8')
+          PY
 
       - name: Siapkan Debug Keystore
         run: |

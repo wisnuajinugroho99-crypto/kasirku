@@ -310,8 +310,10 @@ CREATE TABLE IF NOT EXISTS coin_clients (
     is_blocked_next_day TINYINT(1)   NOT NULL DEFAULT 0,
     blocked_until       VARCHAR(32)  NULL,
     server_code         VARCHAR(64)  NOT NULL DEFAULT 'KASIRKU-OFFICIAL-01',
+    device_id           VARCHAR(128) NULL DEFAULT NULL,
     updated_at          TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    PRIMARY KEY (no_wa)
+    PRIMARY KEY (no_wa),
+    KEY idx_coin_clients_device (device_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS coin_packages (

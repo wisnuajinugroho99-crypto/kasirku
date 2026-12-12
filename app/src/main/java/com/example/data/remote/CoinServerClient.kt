@@ -32,7 +32,9 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class CoinServerClient(
-    private val config: CoinServerConfig = CoinServerConfig()
+    private val config: CoinServerConfig = CoinServerConfig(),
+    private val deviceIdProvider: (suspend () -> String)? = null,
+    private val configProvider: (suspend () -> CoinServerConfig)? = null
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -41,14 +43,27 @@ class CoinServerClient(
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val fallbackDeviceId: String by lazy { "AND-${java.util.UUID.randomUUID()}" }
+
+    suspend fun getOrCreateDeviceId(): String {
+        val provided = runCatching { deviceIdProvider?.invoke()?.trim().orEmpty() }.getOrDefault("")
+        return provided.ifBlank { fallbackDeviceId }
+    }
+
+    private suspend fun resolveConfig(): CoinServerConfig {
+        return runCatching { configProvider?.invoke() }.getOrNull() ?: config
+    }
 
     suspend fun getStatus(rawPhone: String): Result<CoinStatusSnapshot> = withContext(Dispatchers.IO) {
         runCatching {
+            val activeConfig = resolveConfig()
             val phone = normalizePhone08(rawPhone)
+            val deviceId = getOrCreateDeviceId()
             val encodedPhone = URLEncoder.encode(phone, "UTF-8")
-            val endpoint = "${config.apiBaseUrl}/api/coin/status?no_wa=$encodedPhone"
-            val req = baseBuilder(endpoint).get().build()
-            val raw = executeHttp(req)
+            val encodedDevice = URLEncoder.encode(deviceId, "UTF-8")
+            val endpoint = "${activeConfig.apiBaseUrl}/api/coin/status?no_wa=$encodedPhone&p_device_id=$encodedDevice"
+            val req = baseBuilder(endpoint, deviceId, activeConfig).get().build()
+            val raw = executeHttp(req, activeConfig)
             val json = JSONObject(raw)
             checkBusinessErrorJson(json)
             parseStatusSnapshot(json)
@@ -57,11 +72,35 @@ class CoinServerClient(
 
     suspend fun getPackages(): Result<List<CoinPackage>> = withContext(Dispatchers.IO) {
         runCatching {
-            val endpoint = "${config.apiBaseUrl}/api/coin/packages"
-            val req = baseBuilder(endpoint).get().build()
-            val bodyStr = executeHttp(req)
+            val activeConfig = resolveConfig()
+            val deviceId = getOrCreateDeviceId()
+            val endpoint = "${activeConfig.apiBaseUrl}/api/coin/packages"
+            val req = baseBuilder(endpoint, deviceId, activeConfig).get().build()
+            val bodyStr = executeHttp(req, activeConfig)
             val parsed = parsePackagesJson(bodyStr)
             parsed.ifEmpty { FALLBACK_COIN_PACKAGES }
+        }
+    }
+
+    suspend fun getLogs(rawPhone: String, limit: Int = 50): Result<JSONArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeConfig = resolveConfig()
+            val phone = normalizePhone08(rawPhone)
+            val deviceId = getOrCreateDeviceId()
+            val safeLimit = limit.coerceIn(1, 200)
+            val encodedPhone = URLEncoder.encode(phone, "UTF-8")
+            val encodedDevice = URLEncoder.encode(deviceId, "UTF-8")
+            val endpoint = "${activeConfig.apiBaseUrl}/api/coin/logs?no_wa=$encodedPhone&p_device_id=$encodedDevice&limit=$safeLimit"
+            val req = baseBuilder(endpoint, deviceId, activeConfig).get().build()
+            val raw = executeHttp(req, activeConfig)
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                val json = JSONObject(trimmed)
+                checkBusinessErrorJson(json)
+                json.optJSONArray("logs") ?: json.optJSONArray("mutations") ?: JSONArray()
+            }
         }
     }
 
@@ -94,16 +133,19 @@ class CoinServerClient(
         refCode: String = ""
     ): Result<CoinConsumeResult> = withContext(Dispatchers.IO) {
         runCatching {
+            val activeConfig = resolveConfig()
             val phone = normalizePhone08(rawPhone)
+            val deviceId = getOrCreateDeviceId()
             val cleanCost = cost.coerceAtLeast(1)
             val payload = JSONObject().apply {
                 put("no_wa", phone)
                 put("action_type", actionType.trim().uppercase())
                 put("cost", cleanCost)
                 put("ref_code", refCode.trim())
-                put("app_signature", config.clientAccessKey)
+                put("p_device_id", deviceId)
+                put("app_signature", activeConfig.clientAccessKey)
             }
-            val raw = executePost("/api/coin/consume-action", payload)
+            val raw = executePost("/api/coin/consume-action", payload, deviceId, activeConfig)
             parseConsumeResult(raw, actionType, defaultCharged = cleanCost)
         }
     }
@@ -114,14 +156,17 @@ class CoinServerClient(
         refCode: String
     ): Result<CoinConsumeResult> = withContext(Dispatchers.IO) {
         runCatching {
+            val activeConfig = resolveConfig()
             val phone = normalizePhone08(rawPhone)
+            val deviceId = getOrCreateDeviceId()
             val payload = JSONObject().apply {
                 put("no_wa", phone)
                 put("action_type", actionType)
                 put("ref_code", refCode.trim())
-                put("app_signature", config.clientAccessKey)
+                put("p_device_id", deviceId)
+                put("app_signature", activeConfig.clientAccessKey)
             }
-            val raw = executePost("/api/coin/consume", payload)
+            val raw = executePost("/api/coin/consume", payload, deviceId, activeConfig)
             parseConsumeResult(raw, actionType)
         }
     }
@@ -129,7 +174,9 @@ class CoinServerClient(
     suspend fun createOrder(rawPhone: String, packageId: String): Result<CoinCreateOrderResult> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val activeConfig = resolveConfig()
                 val phone = normalizePhone08(rawPhone)
+                val deviceId = getOrCreateDeviceId()
                 val cleanPkg = packageId.trim()
                 if (cleanPkg.isBlank()) {
                     throw CoinServerException(CoinErrorType.SERVER_ERROR, "Pilih paket coin terlebih dahulu.")
@@ -137,41 +184,57 @@ class CoinServerClient(
                 val payload = JSONObject().apply {
                     put("no_wa", phone)
                     put("package_id", cleanPkg)
-                    put("app_signature", config.clientAccessKey)
+                    put("p_device_id", deviceId)
+                    put("app_signature", activeConfig.clientAccessKey)
                 }
-                val raw = executePost("/api/coin/orders", payload)
+                val raw = executePost("/api/coin/orders", payload, deviceId, activeConfig)
                 parseCreateOrderResult(raw, cleanPkg)
             }
         }
 
-    private fun baseBuilder(url: String): Request.Builder {
+    private fun baseBuilder(
+        url: String,
+        deviceId: String = "",
+        activeConfig: CoinServerConfig = config
+    ): Request.Builder {
         val builder = Request.Builder()
             .url(url)
             .addHeader("Accept", "application/json")
-            .addHeader("X-Server-Code", config.serverCode)
-            .addHeader("X-App-Signature", config.clientAccessKey)
-        if (config.apiClientKey.isNotBlank()) {
-            builder.addHeader("X-Client-Key", config.apiClientKey)
+            .addHeader("X-Server-Code", activeConfig.serverCode)
+            .addHeader("X-App-Signature", activeConfig.clientAccessKey)
+        if (deviceId.isNotBlank()) {
+            builder.addHeader("X-Device-Id", deviceId)
+        }
+        if (activeConfig.apiClientKey.isNotBlank()) {
+            builder.addHeader("X-Client-Key", activeConfig.apiClientKey)
         }
         return builder
     }
 
-    private fun executePost(path: String, body: JSONObject): String {
-        val url = "${config.apiBaseUrl}$path"
-        val req = baseBuilder(url)
+    private fun executePost(
+        path: String,
+        body: JSONObject,
+        deviceId: String = "",
+        activeConfig: CoinServerConfig = config
+    ): String {
+        val url = "${activeConfig.apiBaseUrl}$path"
+        val req = baseBuilder(url, deviceId, activeConfig)
             .post(body.toString().toRequestBody(jsonMediaType))
             .addHeader("Content-Type", "application/json")
             .build()
-        return executeHttp(req)
+        return executeHttp(req, activeConfig)
     }
 
-    private fun executeHttp(request: Request): String {
+    private fun executeHttp(
+        request: Request,
+        activeConfig: CoinServerConfig = config
+    ): String {
         val response = try {
             httpClient.newCall(request).execute()
         } catch (_: IOException) {
             throw CoinServerException(
                 CoinErrorType.OFFLINE_OR_TIMEOUT,
-                "Tidak dapat menjangkau server hosting (${config.apiBaseUrl}). Periksa koneksi internet Anda."
+                "Tidak dapat menjangkau server hosting (${activeConfig.apiBaseUrl}). Periksa koneksi internet Anda."
             )
         }
         return response.use { resp ->
@@ -385,32 +448,77 @@ class CoinServerClient(
             )
         }
 
+        fun isDeviceLockedError(err: Throwable?): Boolean {
+            var current: Throwable? = err
+            var depth = 0
+            while (current != null && depth < 5) {
+                if (current is CoinServerException && current.errorType == CoinErrorType.DEVICE_LOCKED) {
+                    return true
+                }
+                val msg = current.message.orEmpty().lowercase()
+                if ("device_locked" in msg || "device locked" in msg || "terkunci di perangkat lain" in msg) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
+
+        private fun isDeviceLockedPayloadOrMessage(code: String, rawMessage: String): Boolean {
+            val codeLower = code.trim().lowercase()
+            val msgLower = rawMessage.lowercase()
+            return "device_locked" in codeLower ||
+                "device_locked" in msgLower ||
+                "device locked" in msgLower ||
+                "terkunci di perangkat lain" in msgLower
+        }
+
         private fun checkBusinessErrorJson(json: JSONObject) {
+            val errCode = json.optString("code", json.optString("error_code", "")).trim()
+            val candidateMsg = json.optString("message", json.optString("error", "")).trim()
+            if (isDeviceLockedPayloadOrMessage(errCode, candidateMsg)) {
+                throw CoinServerException(
+                    CoinErrorType.DEVICE_LOCKED,
+                    com.example.domain.model.CoinRuleHelper.DEVICE_LOCKED_MESSAGE
+                )
+            }
             if (json.has("ok") && !json.optBoolean("ok", true)) {
                 val msg = json.optString("message", json.optString("error", "Permintaan ditolak oleh Coin Server."))
-                throw classifyMessage(msg)
+                throw classifyMessage(msg, code = errCode)
             }
             if (json.has("success") && !json.optBoolean("success", true)) {
                 val msg = json.optString("message", json.optString("error", "Permintaan ditolak oleh Coin Server."))
-                throw classifyMessage(msg)
+                throw classifyMessage(msg, code = errCode)
             }
             val errStr = json.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
             if (errStr != null) {
-                throw classifyMessage(json.optString("message", errStr))
+                throw classifyMessage(json.optString("message", errStr), code = errCode)
             }
         }
 
         private fun mapHttpOrPayloadError(statusCode: Int, body: String): CoinServerException {
+            var extractedCode = ""
             val extracted = runCatching {
                 val obj = JSONObject(body)
+                extractedCode = obj.optString("code", obj.optString("error_code", "")).trim()
                 obj.optString("message", obj.optString("error", obj.optString("hint", body)))
             }.getOrDefault(body).ifBlank { "HTTP $statusCode" }
-            return classifyMessage(extracted, statusCode)
+            return classifyMessage(extracted, statusCode, extractedCode)
         }
 
-        internal fun classifyMessage(rawMessage: String, statusCode: Int = 400): CoinServerException {
+        internal fun classifyMessage(
+            rawMessage: String,
+            statusCode: Int = 400,
+            code: String = ""
+        ): CoinServerException {
             val lower = rawMessage.lowercase()
             return when {
+                isDeviceLockedPayloadOrMessage(code, rawMessage) ->
+                    CoinServerException(
+                        CoinErrorType.DEVICE_LOCKED,
+                        com.example.domain.model.CoinRuleHelper.DEVICE_LOCKED_MESSAGE
+                    )
                 "maintenance" in lower || "pemeliharaan" in lower ->
                     CoinServerException(CoinErrorType.MAINTENANCE, "Coin Server sedang dalam pemeliharaan. Coba lagi beberapa saat.")
                 "next_day" in lower || "besok" in lower || "exhausted" in lower || "coin habis" in lower ->
@@ -436,8 +544,11 @@ class CoinServerClient(
 class CoinRealtimeClient(
     private val config: CoinServerConfig = CoinServerConfig(),
     private val scope: CoroutineScope,
+    private val deviceIdProvider: (suspend () -> String)? = null,
+    private val configProvider: (suspend () -> CoinServerConfig)? = null,
     private val onPackagesOrConfigUpdated: () -> Unit,
-    private val onOrderApproved: (orderCode: String, noWa: String) -> Unit = { _, _ -> }
+    private val onOrderApproved: (orderCode: String, noWa: String) -> Unit = { _, _ -> },
+    private val onDeviceLocked: (String) -> Unit = {}
 ) {
     private val wsHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -448,19 +559,38 @@ class CoinRealtimeClient(
 
     @Volatile
     private var webSocket: WebSocket? = null
+    private var connectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     @Volatile
     private var shouldStayConnected = false
+    private val fallbackDeviceId: String by lazy { "AND-${java.util.UUID.randomUUID()}" }
+
+    private suspend fun resolveDeviceId(): String {
+        val provided = runCatching { deviceIdProvider?.invoke()?.trim().orEmpty() }.getOrDefault("")
+        return provided.ifBlank { fallbackDeviceId }
+    }
+
+    private suspend fun resolveConfig(): CoinServerConfig {
+        return runCatching { configProvider?.invoke() }.getOrNull() ?: config
+    }
 
     fun connect() {
         shouldStayConnected = true
-        if (webSocket != null) return
-        openSocket()
+        if (webSocket != null || connectJob?.isActive == true) return
+        connectJob = scope.launch(Dispatchers.IO) {
+            val deviceId = resolveDeviceId()
+            val activeConfig = resolveConfig()
+            if (shouldStayConnected && webSocket == null) {
+                openSocket(deviceId, activeConfig)
+            }
+        }
     }
 
     fun disconnect() {
         shouldStayConnected = false
+        connectJob?.cancel()
+        connectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         heartbeatJob?.cancel()
@@ -469,19 +599,21 @@ class CoinRealtimeClient(
         webSocket = null
     }
 
-    private fun openSocket() {
-        val baseWs = config.apiBaseUrl
+    private fun openSocket(deviceId: String, activeConfig: CoinServerConfig = config) {
+        val baseWs = activeConfig.apiBaseUrl
             .trim()
             .trimEnd('/')
             .replaceFirst("https://", "wss://")
             .replaceFirst("http://", "ws://")
-        val wsUrl = "$baseWs/ws/coin"
+        val encodedDevice = URLEncoder.encode(deviceId, "UTF-8")
+        val wsUrl = "$baseWs/ws/coin?p_device_id=$encodedDevice"
         val reqBuilder = Request.Builder()
             .url(wsUrl)
-            .addHeader("X-Server-Code", config.serverCode)
-            .addHeader("X-App-Signature", config.clientAccessKey)
-        if (config.apiClientKey.isNotBlank()) {
-            reqBuilder.addHeader("X-Client-Key", config.apiClientKey)
+            .addHeader("X-Server-Code", activeConfig.serverCode)
+            .addHeader("X-App-Signature", activeConfig.clientAccessKey)
+            .addHeader("X-Device-Id", deviceId)
+        if (activeConfig.apiClientKey.isNotBlank()) {
+            reqBuilder.addHeader("X-Client-Key", activeConfig.apiClientKey)
         }
         webSocket = wsHttpClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -527,7 +659,7 @@ class CoinRealtimeClient(
         reconnectJob = scope.launch(Dispatchers.IO) {
             delay(8_000L)
             if (shouldStayConnected && webSocket == null) {
-                openSocket()
+                openSocket(resolveDeviceId(), resolveConfig())
             }
         }
     }
@@ -536,6 +668,13 @@ class CoinRealtimeClient(
         runCatching {
             val msg = JSONObject(raw)
             val action = msg.optString("event", msg.optString("type", "")).uppercase()
+            val code = msg.optString("code", msg.optString("error_code", "")).uppercase()
+            val errMsg = msg.optString("message", msg.optString("error", "")).uppercase()
+            if (action == "DEVICE_LOCKED" || "DEVICE_LOCKED" in code || "DEVICE_LOCKED" in errMsg) {
+                disconnect()
+                onDeviceLocked(com.example.domain.model.CoinRuleHelper.DEVICE_LOCKED_MESSAGE)
+                return
+            }
             when (action) {
                 "ORDER_APPROVED" -> {
                     val orderCode = msg.optString("order_code", msg.optString("orderCode", ""))

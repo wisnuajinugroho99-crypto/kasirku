@@ -288,11 +288,15 @@ fun PusatCoinScreen(
 
         // Error / Alert Banners
         if (!coinState.lastError.isNullOrBlank()) {
+            val isDeviceLockedError =
+                coinState.lastErrorType == com.example.domain.model.CoinErrorType.DEVICE_LOCKED ||
+                    coinState.isDeviceLocked
             item {
                 CoinAlertBanner(
-                    title = "Perhatian Coin Server",
+                    title = if (isDeviceLockedError) "Perangkat Terkunci (DEVICE_LOCKED)" else "Perhatian Coin Server",
                     message = coinState.lastError!!,
-                    isDanger = true
+                    isDanger = true,
+                    modifier = if (isDeviceLockedError) Modifier.testTag("coin_device_locked_banner") else Modifier
                 )
             }
         }
@@ -430,6 +434,7 @@ fun PusatCoinScreen(
                     hasPendingOrder = pendingOrderForPkg != null,
                     isCreatingOrder = coinState.isCreatingOrder,
                     isPhoneConfirmed = coinState.isPhoneConfirmed,
+                    isDeviceLocked = coinState.isDeviceLocked,
                     onCreateOrder = {
                         viewModel.clearPromoHighlight()
                         if (pendingOrderForPkg != null) {
@@ -483,6 +488,7 @@ fun PusatCoinScreen(
                     hasPendingOrder = pendingOrderForPkg != null,
                     isCreatingOrder = coinState.isCreatingOrder,
                     isPhoneConfirmed = coinState.isPhoneConfirmed,
+                    isDeviceLocked = coinState.isDeviceLocked,
                     onCreateOrder = {
                         viewModel.clearPromoHighlight()
                         if (pendingOrderForPkg != null) {
@@ -600,13 +606,14 @@ fun PusatCoinScreen(
 private fun CoinAlertBanner(
     title: String,
     message: String,
-    isDanger: Boolean
+    isDanger: Boolean,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         color = if (isDanger) DangerRedContainer else WarningAmberContainer,
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, if (isDanger) DangerRed.copy(alpha = 0.45f) else WarningAmber.copy(alpha = 0.5f)),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier.padding(14.dp),
@@ -1134,6 +1141,7 @@ private fun CoinPackageCard(
     hasPendingOrder: Boolean = false,
     isCreatingOrder: Boolean,
     isPhoneConfirmed: Boolean,
+    isDeviceLocked: Boolean = false,
     onCreateOrder: () -> Unit,
     onNegoWa: () -> Unit
 ) {
@@ -1305,7 +1313,7 @@ private fun CoinPackageCard(
             } else {
                 Button(
                     onClick = onCreateOrder,
-                    enabled = !isCreatingOrder && isPhoneConfirmed,
+                    enabled = !isCreatingOrder && isPhoneConfirmed && !isDeviceLocked,
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isHighlighted) SuccessGreen else PrimaryBlue,
@@ -1327,6 +1335,7 @@ private fun CoinPackageCard(
                     } else {
                         Text(
                             text = when {
+                                isDeviceLocked -> "Perangkat Terkunci"
                                 !isPhoneConfirmed -> "Konfirmasi No. WA Dulu"
                                 hasPendingOrder -> "Lihat Order Pending"
                                 isHighlighted -> "Buat Order Sekarang"

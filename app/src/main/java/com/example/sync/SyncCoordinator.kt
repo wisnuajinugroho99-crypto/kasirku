@@ -417,7 +417,18 @@ object SyncCoordinator {
                 val (flushedCoins, _) = runCatching {
                     ResilientCloudSyncLayer.flushPendingCoinEvents(
                         sessionPrefs = sessionPrefs,
-                        coinClient = com.example.data.remote.CoinServerClient()
+                        coinClient = com.example.data.remote.CoinServerClient(
+                            deviceIdProvider = { sessionPrefs.getOrCreateCoinDeviceId() },
+                            configProvider = {
+                                val base = com.example.domain.model.CoinServerConfig()
+                                val savedUrl = PrivateApiClient.normalizeBaseUrl(sessionPrefs.getApiBaseUrl())
+                                val savedKey = sessionPrefs.getApiClientKey().trim()
+                                base.copy(
+                                    apiBaseUrl = savedUrl.ifBlank { base.apiBaseUrl }.trimEnd('/'),
+                                    apiClientKey = savedKey.ifBlank { base.apiClientKey }
+                                )
+                            }
+                        )
                     )
                 }.getOrDefault(0 to null)
                 recordSyncSuccess(appContext, sessionPrefs, totalSyncedChanges + flushedCoins)
